@@ -26,11 +26,11 @@ from models import CaptionBaselineModel, count_parameters
 
 
 def _clean_text(text: str) -> str:
-    """Fallback tokenizer normalization when Java PTBTokenizer is unavailable."""
-    text = text.lower().strip()
+    """Deterministic Python tokenizer normalization (immune to PTBTokenizer line-shift bugs)."""
+    text = text.replace("\r", " ").replace("\n", " ").lower().strip()
     text = re.sub(r"([.,!?;:\"\'()])", r" \1 ", text)
     text = re.sub(r"\s+", " ", text).strip()
-    return text
+    return text or "."
 
 
 def compute_caption_metrics(
@@ -38,9 +38,12 @@ def compute_caption_metrics(
     references: Dict[str, List[str]],
     compute_meteor: bool = True,
     compute_spice: bool = False,
+    use_ptb: bool = False,
 ) -> Dict[str, float]:
     """
     Compute CIDEr, BLEU-1..4, ROUGE-L, and optionally METEOR & SPICE using pycocoevalcap.
+    Uses deterministic Python tokenization by default to prevent PTBTokenizer newline/line-shift
+    misalignment bugs on Linux/Colab runtimes.
     Args:
         predictions: dict mapping image_id -> single generated caption string
         references:  dict mapping image_id -> list of 5 ground-truth caption strings
@@ -51,19 +54,20 @@ def compute_caption_metrics(
 
     has_java = shutil.which("java") is not None
 
-    # Format for pycocoevalcap
-    gts_raw = {}
-    res_raw = {}
-    for img_id, pred_cap in predictions.items():
-        gts_raw[img_id] = [{"caption": ref} for ref in references[img_id]]
-        res_raw[img_id] = [{"caption": pred_cap}]
-
     gts = None
     res = None
-    if has_java:
+    if use_ptb and has_java:
         try:
             from pycocoevalcap.tokenizer.ptbtokenizer import PTBTokenizer
 
+            gts_raw = {
+                img_id: [{"caption": ref.replace("\r", " ").replace("\n", " ").strip() or "."} for ref in references[img_id]]
+                for img_id in predictions
+            }
+            res_raw = {
+                img_id: [{"caption": pred_cap.replace("\r", " ").replace("\n", " ").strip() or "."}]
+                for img_id, pred_cap in predictions.items()
+            }
             tokenizer = PTBTokenizer()
             gts = tokenizer.tokenize(gts_raw)
             res = tokenizer.tokenize(res_raw)
@@ -78,7 +82,7 @@ def compute_caption_metrics(
 
     # 1. BLEU-1..4
     bleu_scorer = Bleu(4)
-    bleu_scores, _ = bleu_scorer.compute_score(gts, res)
+    bleu_scores, _ = bleu_scorer.compute_score(gts, res, verbose=0)
     metrics["BLEU-1"] = float(bleu_scores[0] * 100.0)
     metrics["BLEU-2"] = float(bleu_scores[1] * 100.0)
     metrics["BLEU-3"] = float(bleu_scores[2] * 100.0)
@@ -107,6 +111,7 @@ def compute_caption_metrics(
                 meteor_scorer = Meteor()
                 meteor_score, _ = meteor_scorer.compute_score(gts_safe, res_safe)
                 metrics["METEOR"] = float(meteor_score * 100.0)
+                metrics["METEOR_backend"] = "java"
                 meteor_computed = True
             except Exception as e:
                 print(f"[WARN] Java METEOR failed ({e}); falling back to NLTK METEOR.")
@@ -138,6 +143,7 @@ def compute_caption_metrics(
                     hyp_toks = _clean_text(predictions[k]).split() or ["."]
                     scores_m.append(nltk_meteor(ref_toks, hyp_toks))
                 metrics["METEOR"] = float(sum(scores_m) / max(len(scores_m), 1) * 100.0)
+                metrics["METEOR_backend"] = "nltk"
             except Exception as e:
                 print(f"[WARN] NLTK METEOR fallback skipped: {e}")
 
